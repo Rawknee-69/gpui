@@ -1155,6 +1155,12 @@ impl WindowsWindowInner {
 
     /// Runs the action for a caption button whose press was released on it.
     fn finish_caption_button_press(&self, handle: HWND, pressed: u32) -> bool {
+        // A listener can close the window during the `MouseUp` dispatch, and
+        // posting the action to a destroyed window would go nowhere.
+        if self.destroyed.get() {
+            return false;
+        }
+
         match pressed {
             HTMINBUTTON if self.is_minimizable => {
                 unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
@@ -1243,17 +1249,20 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let press = if button == MouseButton::Left {
-            CaptionButtonPress::start(wparam.0 as u32)
+        let hit = wparam.0 as u32;
+        let press = if button == MouseButton::Left && CaptionButtonPress::is_caption(hit) {
+            // `DefWindowProc` captures the mouse for the caption press we take
+            // from it. Without the capture, the moves and the release go to
+            // whatever window is under the pointer once it leaves this one.
+            unsafe { SetCapture(handle) };
+            // Another window owns the mouse, so leave the press to
+            // `DefWindowProc` instead of holding one that no release can end.
+            CaptionButtonPress::start(hit, unsafe { GetCapture() } == handle)
         } else {
             None
         };
         if let Some(press) = press {
             self.state.caption_button_press.set(press);
-            // `DefWindowProc` captures the mouse for the caption press we take
-            // from it. Without the capture, the moves and the release go to
-            // whatever window is under the pointer once it leaves this one.
-            unsafe { SetCapture(handle) };
         }
 
         if let Some(mut func) = self.state.callbacks.input.take() {

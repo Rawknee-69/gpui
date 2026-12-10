@@ -1442,10 +1442,15 @@ pub(crate) enum CaptionButtonPress {
 }
 
 impl CaptionButtonPress {
+    pub fn is_caption(hit_test: u32) -> bool {
+        matches!(hit_test, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
+    }
+
     /// The press to hold for a left non-client press on `hit_test`, or `None`
-    /// when the area is not a caption button.
-    pub fn start(hit_test: u32) -> Option<Self> {
-        matches!(hit_test, HTMINBUTTON | HTMAXBUTTON | HTCLOSE).then_some(Self::Held(hit_test))
+    /// when the area is not a caption button or the window did not get the
+    /// capture that ends it.
+    pub fn start(hit_test: u32, captured: bool) -> Option<Self> {
+        (captured && Self::is_caption(hit_test)).then_some(Self::Held(hit_test))
     }
 
     pub fn is_held(&self) -> bool {
@@ -1930,18 +1935,25 @@ mod tests {
 
     #[test]
     fn test_caption_press_is_kept_only_for_caption_buttons() {
-        assert_eq!(CaptionButtonPress::start(HTCAPTION), None);
+        assert_eq!(CaptionButtonPress::start(HTCAPTION, true), None);
 
         assert_eq!(
-            CaptionButtonPress::start(HTCLOSE),
+            CaptionButtonPress::start(HTCLOSE, true),
             Some(CaptionButtonPress::Held(HTCLOSE))
         );
     }
 
     #[test]
+    fn test_caption_press_is_dropped_without_the_mouse_capture() {
+        for button in [HTMINBUTTON, HTMAXBUTTON, HTCLOSE] {
+            assert_eq!(CaptionButtonPress::start(button, false), None);
+        }
+    }
+
+    #[test]
     fn test_caption_press_acts_when_released_on_the_same_button() {
         for button in [HTMINBUTTON, HTMAXBUTTON, HTCLOSE] {
-            let mut press = CaptionButtonPress::start(button).unwrap();
+            let mut press = CaptionButtonPress::start(button, true).unwrap();
 
             assert_eq!(press.release(Some(button)), Some(button));
             assert_eq!(press, CaptionButtonPress::Idle);
@@ -1950,7 +1962,7 @@ mod tests {
 
     #[test]
     fn test_caption_press_does_not_act_when_released_off_the_window() {
-        let mut press = CaptionButtonPress::start(HTCLOSE).unwrap();
+        let mut press = CaptionButtonPress::start(HTCLOSE, true).unwrap();
 
         assert_eq!(press.release(None), None);
         assert_eq!(press, CaptionButtonPress::Idle);
@@ -1958,7 +1970,7 @@ mod tests {
 
     #[test]
     fn test_caption_press_does_not_act_when_released_on_another_button() {
-        let mut press = CaptionButtonPress::start(HTCLOSE).unwrap();
+        let mut press = CaptionButtonPress::start(HTCLOSE, true).unwrap();
 
         assert_eq!(press.release(Some(HTMAXBUTTON)), None);
         assert_eq!(press, CaptionButtonPress::Idle);
@@ -1966,7 +1978,7 @@ mod tests {
 
     #[test]
     fn test_cancelled_caption_press_does_not_act_later() {
-        let mut press = CaptionButtonPress::start(HTCLOSE).unwrap();
+        let mut press = CaptionButtonPress::start(HTCLOSE, true).unwrap();
 
         press.cancel();
         assert!(!press.is_held());
