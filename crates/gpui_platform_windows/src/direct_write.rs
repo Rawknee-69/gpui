@@ -259,7 +259,7 @@ impl DirectWriteState {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
             let info = [&this.custom_font_collection, &this.system_font_collection]
                 .into_iter()
-                .find_map(|font_collection| unsafe {
+                .find_map(|font_collection| {
                     DirectWriteState::make_font_from_font_collection(
                         font,
                         font_collection,
@@ -279,12 +279,17 @@ impl DirectWriteState {
 
         let mut font_id = select_font(self, font);
         if font_id.is_none() {
-            // try updating system fonts and reselect
+            // Reselect from the current system collection, which picks up fonts
+            // installed since it was fetched. Don't force a check for updates
+            // (`checkForUpdates`): that blocks the UI thread for milliseconds on
+            // every missing font, while the font cache service reports
+            // installations without it.
             let mut collection = None;
+            // SAFETY: `collection` is a valid out pointer for the duration of the call.
             let font_collection_updated = unsafe {
                 components
                     .factory
-                    .GetSystemFontCollection(false, &mut collection, true)
+                    .GetSystemFontCollection(false, &mut collection, false)
             }
             .log_err()
             .is_some();
@@ -357,7 +362,7 @@ impl DirectWriteState {
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
                 let family_name = HSTRING::from(family_name);
-                let Some((collection, font_face)) =
+                let Some((collection, fonts)) =
                     font_sets.iter().find_map(|(collection, font_set)| {
                         let fonts = font_set
                             .GetMatchingFonts(
@@ -367,28 +372,38 @@ impl DirectWriteState {
                                 DWRITE_FONT_STYLE_NORMAL,
                             )
                             .log_err()?;
-                        if fonts.GetFontCount() == 0 {
-                            return None;
-                        }
-                        Some((*collection, fonts.GetFontFaceReference(0).log_err()?))
+                        (fonts.GetFontCount() > 0).then_some((*collection, fonts))
                     })
                 else {
                     continue;
                 };
-                let font = font_face.CreateFontFace()?;
-                let mut count = 0;
-                font.GetUnicodeRanges(None, &mut count).ok();
-                if count == 0 {
+                // DirectWrite picks the face for a run's weight and style among
+                // the family's fonts, so map every character any face covers.
+                unicode_ranges.clear();
+                for index in 0..fonts.GetFontCount() {
+                    let Some(font) = fonts
+                        .GetFontFaceReference(index)
+                        .and_then(|font_face| font_face.CreateFontFace())
+                        .log_err()
+                    else {
+                        continue;
+                    };
+                    let mut count = 0;
+                    font.GetUnicodeRanges(None, &mut count).ok();
+                    let start = unicode_ranges.len();
+                    unicode_ranges.resize_with(start + count as usize, Default::default);
+                    if font
+                        .GetUnicodeRanges(Some(&mut unicode_ranges[start..]), &mut count)
+                        .log_err()
+                        .is_none()
+                    {
+                        unicode_ranges.truncate(start);
+                    }
+                }
+                merge_unicode_ranges(&mut unicode_ranges);
+                if unicode_ranges.is_empty() {
                     continue;
                 }
-                unicode_ranges.clear();
-                unicode_ranges.resize_with(count as usize, DWRITE_UNICODE_RANGE::default);
-                let Some(_) = font
-                    .GetUnicodeRanges(Some(&mut unicode_ranges), &mut count)
-                    .log_err()
-                else {
-                    continue;
-                };
                 // Without a collection, DirectWrite looks the family up
                 // among the system's fonts only.
                 let collection: IDWriteFontCollection = collection.cast()?;
@@ -407,7 +422,7 @@ impl DirectWriteState {
         }
     }
 
-    unsafe fn generate_font_features(
+    fn generate_font_features(
         factory: &IDWriteFactory5,
         font_features: &FontFeatures,
     ) -> Result<IDWriteTypography> {
@@ -416,7 +431,7 @@ impl DirectWriteState {
         Ok(direct_write_features)
     }
 
-    unsafe fn make_font_from_font_collection(
+    fn make_font_from_font_collection(
         &Font {
             ref family,
             ref features,
@@ -462,7 +477,7 @@ impl DirectWriteState {
                 let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
-                    unsafe { Self::generate_font_features(factory, features).log_err()? };
+                    Self::generate_font_features(factory, features).log_err()?;
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
                     Self::generate_font_fallbacks(
                         fallbacks,
@@ -1768,6 +1783,21 @@ fn get_font_names_from_collection(
     }
 }
 
+/// Sorts `ranges` and merges the ones that overlap or touch.
+fn merge_unicode_ranges(ranges: &mut Vec<DWRITE_UNICODE_RANGE>) {
+    ranges.sort_unstable_by_key(|range| range.first);
+    let mut merged: Vec<DWRITE_UNICODE_RANGE> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        match merged.last_mut() {
+            Some(last) if range.first <= last.last.saturating_add(1) => {
+                last.last = last.last.max(range.last);
+            }
+            _ => merged.push(range),
+        }
+    }
+    *ranges = merged;
+}
+
 /// Returns the weight-stretch-style family name of the fonts in `fontset` whose
 /// typographic family name is `typographic_family`.
 ///
@@ -2044,7 +2074,9 @@ mod tests {
         WindowTextSystem, px,
     };
     use std::{borrow::Cow, sync::Arc};
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+    };
 
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
@@ -2435,6 +2467,58 @@ mod tests {
         assert_eq!(family_at(0).as_deref(), Some("GpuiTestColor"));
         assert_eq!(family_at(1).as_deref(), Some("Lilex"));
         Ok(())
+    }
+
+    #[test]
+    fn fallbacks_cover_characters_of_every_face() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf")),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+            )),
+        ])?;
+        // GpuiTestVariable has a glyph for "b" but none for "x", which only
+        // GpuiTestFallback's Bold face has.
+        let font_id = fonts.font_id(&Font {
+            family: "GpuiTestVariable".into(),
+            weight: FontWeight::BOLD,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+            ..Default::default()
+        })?;
+        let layout = fonts.layout_line("bx", px(16.), &[FontRun { font_id, len: 2 }]);
+        let family_at = |index: usize| {
+            let run = layout
+                .runs
+                .iter()
+                .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))?;
+            Some(
+                fonts.state.read().fonts[run.font_id.0]
+                    .font_family_h
+                    .to_string(),
+            )
+        };
+        assert_eq!(family_at(1).as_deref(), Some("GpuiTestFallback"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_unicode_ranges() {
+        let range = |first, last| DWRITE_UNICODE_RANGE { first, last };
+        let mut ranges = vec![
+            range(0x80, 0xff),
+            range(0x20, 0x7e),
+            range(0x7f, 0x7f),
+            range(0x100, 0x120),
+            range(0x200, 0x210),
+            range(0x205, 0x208),
+        ];
+        super::merge_unicode_ranges(&mut ranges);
+        let ranges: Vec<_> = ranges.iter().map(|r| (r.first, r.last)).collect();
+        assert_eq!(ranges, [(0x20, 0x120), (0x200, 0x210)]);
     }
 
     #[test]
