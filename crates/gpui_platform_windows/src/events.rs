@@ -517,42 +517,92 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let handled = if let Some(mut func) = self.state.callbacks.input.take() {
-            let x = lparam.signed_loword() as f32;
-            let y = lparam.signed_hiword() as f32;
-            let click_count = self.state.click_state.current_count.get();
-            let scale_factor = self.state.scale_factor.get();
-
-            let input = PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position: logical_point(x, y, scale_factor),
-                modifiers: current_modifiers(),
-                click_count,
-            });
-            let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
-            handled
-        } else {
-            false
-        };
-
-        let mut acted = false;
-        if button == MouseButton::Left {
-            let mut press = self.state.caption_button_press.get();
-            if press.is_held() {
-                // The `MouseUp` above moved the hit test to where the release
-                // happened, so the button under the pointer decides whether
-                // the press still belongs to it.
-                acted = press
-                    .release(self.window_control_hit_test().map(|hit| hit as u32))
-                    .is_some_and(|pressed| self.finish_caption_button_press(handle, pressed));
-                self.state.caption_button_press.set(press);
-            }
+        // Client presses take the capture too; keep it while a caption press
+        // still owns it.
+        if !self.state.caption_button_press.get().is_held() {
+            unsafe { ReleaseCapture().log_err() };
         }
 
-        unsafe { ReleaseCapture().log_err() };
+        let position = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        self.mouse_up(handle, button, position, None)
+    }
 
-        if handled || acted { Some(0) } else { Some(1) }
+    /// Ends a mouse press, completing a held caption button when the release
+    /// lands on it and the app did not handle the release itself.
+    ///
+    /// `position` is in client coordinates and `nc_hit` is the non-client hit
+    /// test for a release that arrived as `WM_NC*BUTTONUP`.
+    fn mouse_up(
+        &self,
+        handle: HWND,
+        button: MouseButton,
+        position: POINT,
+        nc_hit: Option<u32>,
+    ) -> Option<isize> {
+        let mut press = if button == MouseButton::Left {
+            self.state.caption_button_press.get()
+        } else {
+            CaptionButtonPress::Idle
+        };
+
+        let click_count = match nc_hit {
+            Some(_) => 1,
+            None => self.state.click_state.current_count.get(),
+        };
+        let position = logical_point(
+            position.x as f32,
+            position.y as f32,
+            self.state.scale_factor.get(),
+        );
+        let handled = self.dispatch_mouse_up(button, position, click_count);
+
+        if press.is_held() {
+            // `MouseUp` moved GPUI's hit test to where the release happened, so
+            // the button under the pointer decides whether the press still
+            // belongs to it.
+            let released_on = if handled == Some(false) {
+                nc_hit.or_else(|| self.window_control_hit_test().map(|hit| hit as u32))
+            } else {
+                None
+            };
+            let action = press.release(released_on);
+            self.state.caption_button_press.set(press);
+
+            if unsafe { GetCapture() } == handle {
+                unsafe { ReleaseCapture().log_err() };
+                if let Some(button) = action {
+                    self.finish_caption_button_press(handle, button);
+                }
+            }
+            Some(0)
+        } else if handled == Some(true) {
+            Some(0)
+        } else if nc_hit.is_some() {
+            None
+        } else {
+            Some(1)
+        }
+    }
+
+    fn dispatch_mouse_up(
+        &self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        click_count: usize,
+    ) -> Option<bool> {
+        let mut func = self.state.callbacks.input.take()?;
+        let handled = !func(PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers: current_modifiers(),
+            click_count,
+        }))
+        .propagate;
+        self.state.callbacks.input.set(Some(func));
+        Some(handled)
     }
 
     fn handle_xbutton_msg(
@@ -1132,17 +1182,58 @@ impl WindowsWindowInner {
         }
     }
 
-    /// Capture moved to another window, so a held caption press can no longer
-    /// complete.
-    fn handle_capture_changed_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+    /// Capture moved to another window, so the app has to hear the press end
+    /// somewhere other than the control under the pointer.
+    fn handle_capture_changed_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
         let new_capture = HWND(wparam.0 as _);
         if !new_capture.is_invalid() && new_capture != handle {
-            let mut press = self.state.caption_button_press.get();
-            press.cancel();
-            self.state.caption_button_press.set(press);
+            self.finish_lost_caption_press();
         }
 
         None
+    }
+
+    /// Drops a held caption press and dispatches a `MouseUp` outside the window,
+    /// so GPUI clears the pressed look without clicking whatever happens to be
+    /// under the pointer.
+    fn finish_lost_caption_press(self: &Rc<Self>) {
+        let mut press = self.state.caption_button_press.get();
+        if !press.is_held() {
+            return;
+        }
+        press.cancel();
+        self.state.caption_button_press.set(press);
+
+        let outside = point(px(-1.), px(-1.));
+        if self
+            .dispatch_mouse_up(
+                MouseButton::Left,
+                outside,
+                self.state.click_state.current_count.get(),
+            )
+            .is_some()
+        {
+            self.handle_mouse_leave_msg();
+            return;
+        }
+
+        // A listener can hand capture to another window while it still owns the
+        // input callback, so finish once that dispatch is over.
+        let window = Rc::downgrade(self);
+        self.executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade()
+                    && !window.state.caption_button_press.get().is_held()
+                {
+                    window.dispatch_mouse_up(
+                        MouseButton::Left,
+                        outside,
+                        window.state.click_state.current_count.get(),
+                    );
+                    window.handle_mouse_leave_msg();
+                }
+            })
+            .detach();
     }
 
     fn handle_nc_mouse_down_msg(
@@ -1152,6 +1243,19 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let press = if button == MouseButton::Left {
+            CaptionButtonPress::start(wparam.0 as u32)
+        } else {
+            None
+        };
+        if let Some(press) = press {
+            self.state.caption_button_press.set(press);
+            // `DefWindowProc` captures the mouse for the caption press we take
+            // from it. Without the capture, the moves and the release go to
+            // whatever window is under the pointer once it leaves this one.
+            unsafe { SetCapture(handle) };
+        }
+
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1175,23 +1279,9 @@ impl WindowsWindowInner {
             if handled {
                 return Some(0);
             }
-        } else {
-        };
-
-        // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
-        if button == MouseButton::Left {
-            let Some(press) = CaptionButtonPress::start(wparam.0 as u32) else {
-                return None;
-            };
-            self.state.caption_button_press.set(press);
-            // `DefWindowProc` captures the mouse for the caption press we take
-            // from it. Without the capture, the moves and the release go to
-            // whatever window is under the pointer once it leaves this one.
-            unsafe { SetCapture(handle) };
-            Some(0)
-        } else {
-            None
         }
+
+        press.is_some().then_some(0)
     }
 
     fn handle_nc_mouse_up_msg(
@@ -1201,40 +1291,12 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let handled = if let Some(mut func) = self.state.callbacks.input.take() {
-            let scale_factor = self.state.scale_factor.get();
-
-            let mut cursor_point = POINT {
-                x: lparam.signed_loword().into(),
-                y: lparam.signed_hiword().into(),
-            };
-            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-            let input = PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-                modifiers: current_modifiers(),
-                click_count: 1,
-            });
-            let handled = !func(input).propagate;
-            self.state.callbacks.input.set(Some(func));
-            handled
-        } else {
-            false
+        let mut position = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
         };
-
-        let mut acted = false;
-        if button == MouseButton::Left {
-            let mut press = self.state.caption_button_press.get();
-            if press.is_held() {
-                acted = press
-                    .release(Some(wparam.0 as u32))
-                    .is_some_and(|pressed| self.finish_caption_button_press(handle, pressed));
-                self.state.caption_button_press.set(press);
-                unsafe { ReleaseCapture().log_err() };
-            }
-        }
-
-        if handled || acted { Some(0) } else { None }
+        unsafe { ScreenToClient(handle, &mut position).ok().log_err() };
+        self.mouse_up(handle, button, position, Some(wparam.0 as u32))
     }
 
     fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
