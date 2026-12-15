@@ -1591,37 +1591,35 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
 pub(crate) enum CaptionButtonPress {
     #[default]
     Idle,
+    /// The app consumed the down but still needs a matching release.
+    AppHandled,
     Held(u32),
 }
 
 impl CaptionButtonPress {
-    pub fn is_caption(hit_test: u32) -> bool {
+    pub(crate) fn is_caption(hit_test: u32) -> bool {
         matches!(hit_test, HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
     }
 
     /// The press to hold for a left non-client press on `hit_test`, or `None`
     /// when the area is not a caption button or the window did not get the
     /// capture that ends it.
-    pub fn start(hit_test: u32, captured: bool) -> Option<Self> {
+    pub(crate) fn start(hit_test: u32, captured: bool) -> Option<Self> {
         (captured && Self::is_caption(hit_test)).then_some(Self::Held(hit_test))
     }
 
-    pub fn is_held(&self) -> bool {
-        matches!(self, Self::Held(_))
+    pub(crate) fn is_held(self) -> bool {
+        self != Self::Idle
     }
 
     /// Ends the press, returning its button when `released_on` is that same
     /// button, which is when the press acts.
-    pub fn release(&mut self, released_on: Option<u32>) -> Option<u32> {
+    pub(crate) fn release(&mut self, released_on: Option<u32>) -> Option<u32> {
         let pressed = match std::mem::take(self) {
-            Self::Idle => None,
+            Self::Idle | Self::AppHandled => None,
             Self::Held(button) => Some(button),
         };
         pressed.filter(|pressed| released_on == Some(*pressed))
-    }
-
-    pub fn cancel(&mut self) {
-        *self = Self::Idle;
     }
 }
 
@@ -2130,6 +2128,153 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
 
     #[test]
+    fn caption_capture_loss_balances_mouse_down() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::{
+                Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+                WindowsAndMessaging::{SendMessageW, WM_CANCELMODE, WM_NCLBUTTONDOWN},
+            },
+        };
+
+        let mut counts = Vec::new();
+        for propagate in [true, false] {
+            let (captured, released, releases) = with_custom_title_bar(move |_, hwnd, _, _| {
+                let inner = super::window_from_hwnd(hwnd).unwrap();
+                let releases = Rc::new(Cell::new(0));
+                inner.state.callbacks.input.set(Some(Box::new({
+                    let releases = releases.clone();
+                    move |event| {
+                        if let PlatformInput::MouseUp(event) = event
+                            && event.button == MouseButton::Left
+                        {
+                            releases.set(releases.get() + 1);
+                        }
+                        DispatchEventResult {
+                            propagate,
+                            default_prevented: false,
+                        }
+                    }
+                })));
+                // SAFETY: Both HWNDs are live on this UI thread. The messages carry no pointers.
+                unsafe {
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCLOSE as usize)), None);
+                    let captured = GetCapture() == hwnd;
+                    if propagate {
+                        SendMessageW(hwnd, WM_CANCELMODE, None, None);
+                    } else {
+                        SetCapture(inner.platform_window_handle);
+                        ReleaseCapture().unwrap();
+                    }
+                    (captured, GetCapture().is_invalid(), releases)
+                }
+            })?;
+            assert!(captured && released);
+            counts.push(releases.get());
+        }
+        assert_eq!(counts, [1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, RECT, WPARAM},
+            Graphics::Gdi::ScreenToClient,
+            UI::{
+                Input::KeyboardAndMouse::GetCapture,
+                WindowsAndMessaging::{
+                    GetWindowRect, HTTOP, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_CLOSE,
+                    WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+                },
+            },
+        };
+
+        let (border, results) = with_custom_title_bar(|_, hwnd, _, _| {
+            let inner = super::window_from_hwnd(hwnd).unwrap();
+            let pack = |p: POINT| LPARAM((p.x as u16 as u32 | (p.y as u32) << 16) as isize);
+            // SAFETY: The HWND belongs to this thread, and rect and edge are writable.
+            let (down, edge, border) = unsafe {
+                let mut rect = RECT::default();
+                GetWindowRect(hwnd, &mut rect).unwrap();
+                let mut edge = POINT {
+                    x: (rect.left + rect.right) / 2,
+                    y: rect.top + 2,
+                };
+                let down = pack(POINT {
+                    x: edge.x,
+                    y: edge.y + 32,
+                });
+                inner
+                    .state
+                    .callbacks
+                    .hit_test_window_control
+                    .set(Some(Box::new(|| Some(WindowControlArea::Close))));
+                let border = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(edge))).0;
+                ScreenToClient(hwnd, &mut edge).ok().unwrap();
+                (down, edge, border)
+            };
+            let inside = POINT { x: 32, y: 32 };
+            let results =
+                [
+                    (POINT { x: -20, y: -20 }, None, true),
+                    (edge, Some(WindowControlArea::Close), true),
+                    (inside, Some(WindowControlArea::Max), true),
+                    (inside, Some(WindowControlArea::Close), false),
+                    (inside, Some(WindowControlArea::Close), true),
+                ]
+                .map(|(position, area, propagate)| {
+                    inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                        DispatchEventResult {
+                            propagate: propagate || !matches!(event, PlatformInput::MouseDown(_)),
+                            default_prevented: false,
+                        }
+                    })));
+                    inner
+                        .state
+                        .callbacks
+                        .hit_test_window_control
+                        .set(Some(Box::new(move || area)));
+                    // SAFETY: Send coordinates to this live HWND and remove only its close requests.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            Some(WPARAM(HTCLOSE as usize)),
+                            Some(down),
+                        );
+                        let captured = GetCapture() == hwnd;
+                        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pack(position)));
+                        let close = || {
+                            PeekMessageW(
+                                &mut MSG::default(),
+                                Some(hwnd),
+                                WM_CLOSE,
+                                WM_CLOSE,
+                                PM_REMOVE,
+                            )
+                            .as_bool()
+                        };
+                        (captured, GetCapture().is_invalid(), close(), close())
+                    }
+                });
+            (border, results)
+        })?;
+        assert_eq!(border, HTTOP as isize);
+        for (captured, released, _, duplicate) in results {
+            assert!(captured && released && !duplicate);
+        }
+        assert_eq!(
+            results.map(|(_, _, close, _)| close),
+            [false, false, false, false, true]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_caption_press_is_kept_only_for_caption_buttons() {
         assert_eq!(CaptionButtonPress::start(HTCAPTION, true), None);
 
@@ -2173,12 +2318,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cancelled_caption_press_does_not_act_later() {
-        let mut press = CaptionButtonPress::start(HTCLOSE, true).unwrap();
-
-        press.cancel();
-        assert!(!press.is_held());
+    fn app_handled_caption_press_tracks_capture_without_acting() {
+        let mut press = CaptionButtonPress::AppHandled;
+        assert!(press.is_held());
         assert_eq!(press.release(Some(HTCLOSE)), None);
+        assert_eq!(press, CaptionButtonPress::Idle);
     }
 
     fn with_custom_title_bar<T: 'static>(
