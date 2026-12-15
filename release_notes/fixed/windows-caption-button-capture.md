@@ -1,1 +1,2 @@
-gpui_platform_windows: A press on an app-drawn caption button (`WindowControlArea::Min`, `Max` or `Close`) captures the mouse, so moving the pointer off the window and releasing it there un-presses the button instead of leaving it pressed.
+gpui_platform_windows: App-drawn caption buttons now clear their pressed state
+when released outside the window or when Windows cancels capture.
